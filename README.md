@@ -32,3 +32,7 @@ python train.py cfg.json
 ```
 python predict.py data_to_be_predicted.json model.pth
 ```
+
+## Publication
+
+This work has been published in the journal _Analytical Chemistry_: [CMSSP: A Contrastive Mass Spectra-Structure Pretraining Model for Metabolite Identification](https://doi.org/10.1021/acs.analchem.4c03724)
