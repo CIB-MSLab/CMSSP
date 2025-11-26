@@ -9,105 +9,55 @@ import utils
 import json
 import pandas as pd
 import pickle
+from rdkit import Chem
+from rdkit.Chem import inchi
 
-MolFeatsCached = {}
+def smiles_to_inchikey(smiles, nostereo=True):
+    try:
+        # 将SMILES转换为分子对象
+        mol = Chem.MolFromSmiles(smiles)
+        if mol is None:
+            return None
+        
+        if nostereo:
+            options = "-SNon"
+            inchi_string = inchi.MolToInchi(mol, options=options)
+        else:
+            inchi_string = inchi.MolToInchi(mol)
 
-def calc_mol_embeddings0(model, smis, cfg):
-    model.eval()
-    
-    valid_mol_embeddings = []
-    with torch.no_grad():
-        for smi in smis:
-            try:
-                mol_features = utils.mol_fp_encoder(smi, tp=cfg.fptype, nbits=cfg.mol_embedding_dim).to(cfg.device)
-                mol_embeddings = model.mol_projection(mol_features.unsqueeze(0))
-                valid_mol_embeddings.append(mol_embeddings.squeeze(0))
-            except Exception as e:
-                print(smi, e)
-                continue
+        if not inchi_string:
+            return None
+        
+        inchikey = inchi.InchiToInchiKey(inchi_string)
 
-    return torch.stack(valid_mol_embeddings)
-
-def calc_mol_embeddings1(model, smis, cfg):
-    model.eval()
-    mol_embeddings = []
-
-    with torch.no_grad():
-        for smi in smis:
-            try:
-                if cfg.mol_encoder == 'fp':
-                    k = hash(smi + f'fp-{cfg.fptype}-{cfg.mol_embedding_dim}')
-                    if k in MolFeatsCached:
-                        feats = MolFeatsCached[k]
-                    else:
-                        feats = utils.mol_fp_encoder(smi, tp=cfg.fptype, nbits=cfg.mol_embedding_dim).to(cfg.device)
-                        MolFeatsCached[k] = feats
-                    me = model.mol_projection(feats.unsqueeze(0))
-                    mol_embeddings.append(me.squeeze(0))
-                elif cfg.mol_encoder == 'gnn':
-                    k = hash(smi + 'gnn')
-                    if k in MolFeatsCached:
-                        gfeats = MolFeatsCached[k]
-                    else:
-                        gfeats = utils.mol_graph_featurizer(smi)
-                        MolFeatsCached[k] = gfeats
-                        
-                    bat = {'A': gfeats['A'].unsqueeze(0).to(cfg.device),
-                           'V': gfeats['V'].unsqueeze(0).to(cfg.device),
-                           'mol_size': gfeats['mol_size'].unsqueeze(0).to(cfg.device)}
-                    
-                    feats = model.mol_gnn_encoder(bat)
-                    me = model.mol_projection(feats)
-                    mol_embeddings.append(me.squeeze(0))
-            except Exception as e:
-                print(smi, e)
-                continue
-
-    return torch.stack(mol_embeddings)
+        return inchikey
+        
+    except Exception as e:
+        print(f"转换失败: {e}")
+        return None
 
 def calc_mol_embeddings(model, smis, cfg):
     model.eval()
     fp_featsl = []
     gnn_featsl = []
     fm_featsl = []
+    valid_smis = []
 
-    for smi in smis:
+    for smil in smis:
+        smi = smil[1]
         try:
             if 'gnn' in cfg.mol_encoder:
-                k = hash(smi + 'gnn')
-                if k in MolFeatsCached:
-                    gnn_feats = MolFeatsCached[k]
-                    if gnn_feats is None:
-                        continue
-                else:
-                    gnn_feats = utils.mol_graph_featurizer(smi)
-                    MolFeatsCached[k] = gnn_feats
-                    if gnn_feats is None:
-                        continue
+                gnn_feats = utils.mol_graph_featurizer(smi)
                 gnn_featsl.append(gnn_feats)
             if 'fp' in cfg.mol_encoder:
-                k = hash(smi + f'fp-{cfg.fptype}-{cfg.mol_embedding_dim}')
-                if k in MolFeatsCached:
-                    fp_feats = MolFeatsCached[k]
-                    if fp_feats is None:
-                        continue
-                else:
-                    fp_feats = utils.mol_fp_encoder(smi, tp=cfg.fptype, nbits=cfg.mol_embedding_dim).to(cfg.device)
-                    MolFeatsCached[k] = fp_feats
+                fp_feats = utils.mol_fp_encoder(smi, tp=cfg.fptype, nbits=cfg.mol_embedding_dim).to(cfg.device)
                 fp_featsl.append(fp_feats)
             if 'fm' in cfg.mol_encoder:
-                k = hash(smi + f'fm-{cfg.fptype}-{cfg.mol_embedding_dim}')
-                if k in MolFeatsCached:
-                    fm_feats = MolFeatsCached[k]
-                    if fm_feats is None:
-                        continue
-                else:
-                    fm_feats = utils.smi2fmvec(smi).to(cfg.device)
-                    MolFeatsCached[k] = fm_feats
+                fm_feats = utils.smi2fmvec(smi).to(cfg.device)
                 fm_featsl.append(fm_feats)
+            valid_smis.append(smil)
         except Exception as e:
             print(smi, e)
-            MolFeatsCached[k] = None
             continue
     
     mol_feat_list = []
@@ -136,6 +86,8 @@ def calc_mol_embeddings(model, smis, cfg):
 
         mol_feat_list.append(model.mol_gnn_encoder(bat))
 
+        del bat
+
     if 'fp' in cfg.mol_encoder:
         mol_feat_list.append(torch.stack(fp_featsl).to(cfg.device))
 
@@ -150,62 +102,85 @@ def calc_mol_embeddings(model, smis, cfg):
     with torch.no_grad():
         mol_embeddings = model.mol_projection(mol_features)
 
-    return mol_embeddings
+    del mol_features, mol_feat_list
 
-def find_matches(model, ms, smis, cfg, n=10):
+    return mol_embeddings, valid_smis
+
+def find_matches(model, ms, smis, cfg, n=10, batch_size=64):
     model.eval()
     with torch.no_grad():
         ms_features = utils.ms_binner(ms, min_mz=cfg.min_mz, max_mz=cfg.max_mz, bin_size=cfg.bin_size, add_nl=cfg.add_nl, binary_intn=cfg.binary_intn).to(cfg.device)
         ms_features = ms_features.unsqueeze(0)
-        ms_embeddings = model.ms_projection(ms_features).squeeze(0)
-
-        #print(43, ms_features.shape, ms_embeddings.shape)
+        ms_embeddings = model.ms_projection(ms_features)
+        ms_embeddings_n = F.normalize(ms_embeddings, p=2, dim=1)
     
-    mol_embeddings  = calc_mol_embeddings(model, smis, cfg)
-
-    mol_embeddings_n = F.normalize(mol_embeddings, p=2, dim=-1)
-    ms_embeddings_n = F.normalize(ms_embeddings, p=2, dim=-1)
-    dot_similarity =  mol_embeddings_n @ ms_embeddings_n.t()
+    # 分批计算相似度并维护top-k
+    all_similarities = []
+    all_valid_smis = []
     
-    if n == -1 or n > len(mol_embeddings):
-        n = len(mol_embeddings)
+    # 收集所有分子embedding
+    all_embeddings = []
+    for i in tqdm(range(0, len(smis), batch_size)):
+        batch_smis = smis[i:i+batch_size]
+        batch_embeddings, valid_smis = calc_mol_embeddings(model, batch_smis, cfg)
+        all_embeddings.append(batch_embeddings)
+        all_valid_smis.extend(valid_smis)
 
-    values, indices = torch.topk(dot_similarity.squeeze(0), n)
+        del batch_embeddings
+    
+    # 全局归一化
+    all_embeddings = torch.cat(all_embeddings, dim=0)
+    all_embeddings_n = F.normalize(all_embeddings, p=2, dim=1)
+    
+    # 计算相似度
+    similarities = F.cosine_similarity(all_embeddings_n, ms_embeddings_n, dim=1)
+    #print('all_embeddings_n.shape', all_embeddings_n.shape, ms_embeddings.shape, len(all_valid_smis), similarities.shape)
+    
+    if n == -1 or n > len(all_valid_smis):
+        n = len(all_valid_smis)
+    
+    values, topk_indices = torch.topk(similarities, n)
+    
+    topk_indices_list = topk_indices.cpu().tolist()
+    #print(len(topk_indices_list), len(all_valid_smis), len(similarities))
+    matchsmis = [all_valid_smis[idx] for idx in topk_indices_list]
 
-    matchsmis   = [smis[idx] for idx in indices]
+    return matchsmis, values.cpu().numpy()*100, topk_indices_list
 
-    return matchsmis, values.to('cpu').data.numpy()*100, indices.to('cpu').data.numpy()    
-
-def calc(models, datal, cfg, saveout=True):
+def calc(models, datal, cfg):
     dicall = {}
     coridxd = {}
 
     for idx, model in enumerate(models):
         for nn, data in enumerate(datal):
             print(f'Calculating {nn}-th MS...')
-            #smipool = [d[1] for d in data['candidates'][:50]]
-            smipool = [d[1] for d in data['candidates']]
 
             try:
-                smis, scores, indices = find_matches(model, data['ms'], smipool, cfg, 50)
+                smis, scores, indices = find_matches(model, data['ms'], data['candidates'], cfg, 50)
             except Exception as e:
                 print(131, e)
                 continue
 
             dic = {}
-            for n, smi in enumerate(smis):
+            for n, smil in enumerate(smis):
+                smi = smil[1]
                 if smi in dic:
-                    dic[smi]['score'] += scores[n]
-                    dic[smi]['iscor'] = data['candidates'][indices[n]][-1]
-                    dic[smi]['idx'] = data['candidates'][indices[n]][0]
+                    dic[smi]['score'] = scores[n]
+                    dic[smi]['iscor'] = smis[n][-1]
+                    dic[smi]['idx'] = smis[n][0]
                 else:
-                    dic[smi] = {'score': scores[n], 'iscor': data['candidates'][indices[n]][-1], 'idx': data['candidates'][indices[n]][0]}
+                    dic[smi] = {'score': scores[n], 'iscor': smis[n][-1], 'idx': smis[n][0]}
 
-            ikey = data['ikey']
+            # 计算去除立体构型分子的inchikey，由于质谱很难区分立体构型，我们认为分子的不同立体构型都算正确匹配
+            ikey = smiles_to_inchikey(data['smiles'], True)
+            if ikey is None:
+                ikey = data['ikey']
+
             if ikey in dicall:
                 for k, v in dic.items():
                     if k in dicall[ikey]:
                         dicall[ikey][k]['score'] += v['score']
+                        dicall[ikey][k]['score'] /= 2
                     else:
                         dicall[ikey][k] = v
             else:
@@ -223,11 +198,14 @@ def calc(models, datal, cfg, saveout=True):
             n = len(scorel)
 
         values, indices = torch.topk(scoretsor, n)
-
-        scorel = values
-        smis   = [smis[i] for i in indices]
-        iscorl = [iscorl[i] for i in indices]
-        indexl = [indexl[i] for i in indices]
+        
+        # 修复：将张量转换为Python列表
+        indices_list = indices.cpu().tolist()
+        
+        scorel = values.cpu().numpy()
+        smis   = [smis[i] for i in indices_list]
+        iscorl = [iscorl[i] for i in indices_list]
+        indexl = [indexl[i] for i in indices_list]
 
         try:
             i = iscorl.index(True)
@@ -253,23 +231,42 @@ def calc(models, datal, cfg, saveout=True):
         if not k in dc:
             dc[k] = [0]
 
-    '''if saveout:
-        df0 = pd.DataFrame(dc)
-        df0.to_csv('summary.csv', index=False)
-
-        df = pd.DataFrame({
-                         'MSFn': ikeysl,
-                         'Item': iteml,
-                         'Index': smisidl, 
-                         'Smiles': smis,
-                         'Score': scoresl,
-                         'IsCorrect': iscorl})
-
-        df.to_csv('predicted.csv', index=False)'''
-
     return sumtop3, dc, dicall
 
-def test(modelfnl, datal, datafn=''):
+def calc_rank(dicall):
+    rankd = {}
+
+    for ikey, dic in dicall.items():
+        smis   = [k for k in dic.keys()]
+        scorel = [d['score'] for d in dic.values()]
+        iscorl = [d['iscor'] for d in dic.values()]
+        indexl = [d['idx'] for d in dic.values()]
+
+        scoretsor = torch.tensor(scorel)
+        n = 100
+        if n > len(scorel):
+            n = len(scorel)
+
+        values, indices = torch.topk(scoretsor, n)
+
+        scorel = values
+        smis   = [smis[i] for i in indices]
+        iscorl = [iscorl[i] for i in indices]
+        indexl = [indexl[i] for i in indices]
+
+        sl = []
+        for n, smi in enumerate(smis):
+            sl.append(f'{scorel[n]}:{smi}:{smiles_to_inchikey(smi)}')
+
+        try:
+            i = iscorl.index(True)
+            rankd[ikey] = {'Hit': i+1, 'Rank': sl}
+        except:
+            pass
+
+    return rankd
+
+def predict(modelfnl, datal, datafn=''):
     maxtop3 = 0
     maxoutt = ''
 
@@ -281,9 +278,8 @@ def test(modelfnl, datal, datafn=''):
 
         model = FragSimiModel(CFG).to(CFG.device)
         model.load_state_dict(d['state_dict'])
-        model.to(CFG.device)
 
-        sumtop3, dc, dicall = calc([model], datal, CFG, saveout=False)
+        sumtop3, dc, dicall = calc([model], datal, CFG)
 
         sumtop10 = 0
         for k in ['Hit %.3d' %(i+1) for i in range(10)]:
@@ -313,12 +309,12 @@ def test(modelfnl, datal, datafn=''):
             maxtop3 = sumtop3
             maxoutt = outt
 
-        dicall['testdata'] = datafn
-        dicall['testrlt'] = outt
-        pickle.dump(dicall, open(fn.replace('.pth', f'-{os.path.basename(datafn).split(".")[0]}-tstrlt.pkl'), 'wb'))
+        basefn = fn.replace('.pth', f'-{os.path.basename(datafn).split(".")[0]}')
+        rank = calc_rank(dicall)
+        json.dump(rank, open(basefn + '-predict-rank.json', 'w'), indent=2)
 
         df = pd.DataFrame(tops)
-        df.to_csv(fn.replace('.pth', f'-{os.path.basename(datafn).split(".")[0]}-tstrlt.csv'), index=False)
+        df.to_csv(basefn + '-predict-summary.csv', index=False)
 
     return maxoutt, maxtop3
 
@@ -326,17 +322,12 @@ def main(datafn, fnl):
     outl = []
 
     datal = json.load(open(datafn))
-    logfn = f'predict_results.csv'
-
-    if not os.path.exists(logfn):
-        open(logfn, 'w').write('Index,Results,Model,Data\n')
 
     n = 0
     for n, fn in enumerate(fnl):
-        out, _ = test([fn], datal, datafn)
+        out, _ = predict([fn], datal, datafn)
         print(out, os.path.basename(fn))
         outl.append(out)
-        open(logfn, 'a').write(f'{n},"{out}",{fn},{datafn}\n')
 
     print(outl)
 

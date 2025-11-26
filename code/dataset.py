@@ -44,6 +44,9 @@ class Dataset(torch.utils.data.Dataset):
     def __getitem__(self, idx):
         item = {}
         try:
+            if 'ms_bins' in self.data[idx]:
+                return self.data[idx]
+                
             if 'nls' in self.data[idx]:
                 nls = self.data[idx]['nls']
             else:
@@ -111,7 +114,7 @@ class PathDataset(torch.utils.data.Dataset):
             item = calc_feats(smi, ms, nls, self.cfg)
 
         except Exception as e:
-            print('='*50, idx, str(e))
+            #print('='*50, idx, str(e))
             return None
 
         return item

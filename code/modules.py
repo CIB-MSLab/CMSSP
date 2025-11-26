@@ -8,9 +8,6 @@ import numpy as np
 from cliplayers import QuickGELU, Transformer as MSTsfmEncoder
 from GNN import layers as gly
 
-loss_func_ms  = nn.CrossEntropyLoss()
-loss_func     = nn.CrossEntropyLoss()
-
 class MolGNNEncoder(nn.Module):
     def __init__(self,
                  outdim,
@@ -144,10 +141,16 @@ class FragSimiModel(nn.Module):
         ms_embeddings = self.ms_projection(ms_features)
         mol_embeddings = self.mol_projection(mol_features)
 
+        # Normalize the projected embeddings
+        mol_embeddings = F.normalize(mol_embeddings, p=2, dim=1)
+        ms_embeddings = F.normalize(ms_embeddings, p=2, dim=1)
+
+        return mol_embeddings, ms_embeddings
+
         # Calculating the Loss
         #logits = (mol_embeddings @ ms_embeddings.t())
         #logit_scale = self.logit_scale.exp()
-        logits = mol_embeddings @ ms_embeddings.t()
+        '''logits = mol_embeddings @ ms_embeddings.t()
         
         ground_truth = torch.arange(ms_features.shape[0], dtype=torch.long, device=self.cfg.device)
 
@@ -155,4 +158,4 @@ class FragSimiModel(nn.Module):
         mol_loss = loss_func(logits.t(), ground_truth)
         loss =  (ms_loss + mol_loss) / 2.0 # shape: (batch_size)
 
-        return loss.mean()
+        return loss.mean()'''
